@@ -33,7 +33,7 @@ async def lifespan(app: FastAPI):
     yield
 
 
-app = FastAPI(title="URL Shortener", version="1.0.0", lifespan=lifespan)
+app = FastAPI(title="URL Shortener", version="1.1.0", lifespan=lifespan)
 
 
 # ---------- Errors ----------
@@ -52,6 +52,10 @@ async def handle_api_error(request: Request, exc: APIError) -> JSONResponse:
 
 @app.exception_handler(RequestValidationError)
 async def handle_validation_error(request: Request, exc: RequestValidationError) -> JSONResponse:
+    for error in exc.errors():
+        field = error["loc"][-1] if error["loc"] else None
+        if field in ("ttl_minutes", "max_clicks"):
+            return error_response(400, "invalid_limits", f"Invalid {field}: {error['msg']}")
     return error_response(
         400,
         "invalid_request",
@@ -99,16 +103,10 @@ def to_response(row: sqlite3.Row) -> LinkResponse:
         clicks=row["clicks"],
         created_at=row["created_at"],
         deleted_at=row["deleted_at"],
+        expires_at=row["expires_at"],
+        max_clicks=row["max_clicks"],
+        status=db.link_status(row),
     )
-
-
-def insert_with_generated_code(conn: sqlite3.Connection, url: str, length: int) -> sqlite3.Row:
-    for _ in range(MAX_GENERATE_ATTEMPTS):
-        try:
-            return db.insert_link(conn, codes.generate_code(length), url)
-        except db.CodeTakenError:
-            continue
-    raise APIError(500, "code_generation_failed", "Could not generate a unique short code.")
 
 
 # ---------- Routes ----------
@@ -131,15 +129,18 @@ def create_link(body: CreateLinkRequest) -> LinkResponse:
 
     settings = get_settings()
     with db.connect(settings.database_path) as conn:
-        if body.custom_code is None:
-            row = insert_with_generated_code(conn, body.url, settings.code_length)
-        else:
+        for _ in range(MAX_GENERATE_ATTEMPTS):
+            code = body.custom_code or codes.generate_code(settings.code_length)
             try:
-                row = db.insert_link(conn, body.custom_code, body.url)
+                row = db.insert_link(conn, code, body.url, body.ttl_minutes, body.max_clicks)
+                break
             except db.CodeTakenError:
-                raise APIError(
-                    409, "code_taken", f"Short code '{body.custom_code}' is already in use."
-                ) from None
+                if body.custom_code is not None:
+                    raise APIError(
+                        409, "code_taken", f"Short code '{code}' is already in use."
+                    ) from None
+        else:
+            raise APIError(500, "code_generation_failed", "Could not generate a unique short code.")
     return to_response(row)
 
 
@@ -154,7 +155,7 @@ def get_link(code: str) -> LinkResponse:
 
 @app.delete("/api/links/{code}", status_code=204)
 def delete_link(code: str) -> Response:
-    with db.connect(get_settings().database_path) as conn:
+    with db.connect(get_settings().database_path, immediate=True) as conn:
         row = db.get_link(conn, code)
         if row is None:
             raise not_found(code)
@@ -167,12 +168,16 @@ def delete_link(code: str) -> Response:
 # Declared last so it never shadows the routes above.
 @app.get("/{code}")
 def redirect(code: str) -> RedirectResponse:
-    with db.connect(get_settings().database_path) as conn:
+    with db.connect(get_settings().database_path, immediate=True) as conn:
         row = db.get_link(conn, code)
         if row is None:
             raise not_found(code)
-        if row["deleted_at"] is not None:
+        status = db.link_status(row)
+        if status == "deleted":
             raise gone(code)
+        if status == "expired":
+            raise APIError(410, "expired", "This link has expired.")
+        if status == "exhausted":
+            raise APIError(410, "exhausted", "This link has reached its click limit.")
         db.increment_clicks(conn, code)
-    # 302, not 301: browsers cache a 301 and skip the server, so clicks would go uncounted.
-    return RedirectResponse(row["url"], status_code=302)
+    return RedirectResponse(row["url"], status_code=302, headers={"Cache-Control": "no-store"})

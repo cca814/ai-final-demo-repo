@@ -19,6 +19,7 @@
     body {
       margin: 0;
       min-height: 100vh;
+      padding: 28px 0;
       display: grid;
       place-items: center;
       background: var(--bg);
@@ -64,13 +65,26 @@
     .result a { flex: 1; color: var(--accent); font-weight: 600; word-break: break-all; }
     .result button { padding: 6px 12px; font-size: 14px; }
     .error { background: var(--error-bg); color: var(--error-text); }
+    .pair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+    #lookup { border-top: 1px solid var(--border); margin-top: 24px; }
+    .row { display: flex; gap: 10px; }
+    .row input { min-width: 0; }
+    .row button { width: auto; margin: 0; flex-shrink: 0; }
+    #details { margin-top: 18px; overflow-wrap: anywhere; }
+    #status { background: #e9f1ff; color: #234982; padding: 4px 10px; border-radius: 12px; }
+    #destination, #stats { color: var(--muted); line-height: 1.6; }
+    #delete { background: transparent; color: var(--error-text); padding: 4px 0; }
+    @media (max-width: 480px) {
+      main { padding: 20px; }
+      .pair { grid-template-columns: 1fr; gap: 0; }
+    }
     [hidden] { display: none; }
   </style>
 </head>
 <body>
   <main>
     <h1>短網址服務</h1>
-    <p class="sub">貼上長網址，取得一個短網址。</p>
+    <p class="sub">可設定有效期限和轉址次數，留白即無限制。</p>
 
     <form id="form">
       <label for="url">原網址</label>
@@ -79,72 +93,124 @@
       <label for="custom_code">自訂短碼 <small>（選填，3–32 個英數字、- 或 _）</small></label>
       <input id="custom_code" name="custom_code" type="text" placeholder="my-link">
 
+      <div class="pair">
+        <div>
+          <label for="ttl">有效時間 <small>（分鐘）</small></label>
+          <input id="ttl" type="number" min="1" max="525600" placeholder="不限">
+        </div>
+        <div>
+          <label for="limit">轉址上限 <small>（次）</small></label>
+          <input id="limit" type="number" min="1" max="1000000" placeholder="不限">
+        </div>
+      </div>
       <button id="submit" type="submit">產生短網址</button>
     </form>
 
-    <div id="result" class="result" hidden>
-      <a id="short-url" href="#" target="_blank" rel="noopener"></a>
-      <button id="copy" type="button">複製</button>
-    </div>
-
+    <form id="lookup">
+      <label for="code">查詢短碼 <small>（不消耗轉址次數）</small></label>
+      <div class="row">
+        <input id="code" required pattern="[A-Za-z0-9_\-]+" placeholder="my-link">
+        <button type="submit">查詢</button>
+      </div>
+    </form>
     <div id="error" class="error" role="alert" hidden></div>
+    <section id="details" aria-live="polite" hidden>
+      <strong id="status"></strong>
+      <div class="result">
+        <a id="short-url" target="_blank" rel="noopener"></a>
+        <button id="copy" type="button">複製</button>
+      </div>
+      <p id="destination"></p>
+      <p id="stats"></p>
+      <button id="delete" type="button">刪除短網址</button>
+    </section>
   </main>
 
   <script>
-    const form = document.getElementById("form");
-    const submit = document.getElementById("submit");
-    const result = document.getElementById("result");
-    const shortUrl = document.getElementById("short-url");
-    const copy = document.getElementById("copy");
-    const error = document.getElementById("error");
-
-    const MESSAGES = {
-      invalid_url: "網址格式不正確，請輸入 http:// 或 https:// 開頭的網址。",
+    const byId = id => document.getElementById(id);
+    const shortUrl = byId("short-url");
+    const copy = byId("copy");
+    const remove = byId("delete");
+    const error = byId("error");
+    const labels = {active: "使用中", expired: "已到期", exhausted: "次數用盡", deleted: "已刪除"};
+    const messages = {
+      invalid_url: "請輸入 http:// 或 https:// 開頭的有效網址。",
       invalid_code: "自訂短碼格式不正確，或使用了保留字。",
-      code_taken: "這個自訂短碼已經被使用了，請換一個。",
-      invalid_request: "請求格式錯誤。",
+      code_taken: "這個短碼已被使用，請換一個。",
+      invalid_limits: "請檢查有效時間與轉址次數。",
+      not_found: "查無此短碼。",
+      gone: "這個短網址已經刪除。",
     };
+    let currentCode;
 
-    function showError(message) {
-      result.hidden = true;
-      error.textContent = message;
-      error.hidden = false;
+    function render(link) {
+      currentCode = link.code;
+      byId("code").value = link.code;
+      byId("status").textContent = labels[link.status];
+      shortUrl.textContent = link.short_url;
+      if (link.status === "active") shortUrl.href = link.short_url;
+      else shortUrl.removeAttribute("href");
+      copy.hidden = link.status !== "active";
+      copy.textContent = "複製";
+      byId("destination").textContent = "原網址 " + link.url;
+      const expiry = link.expires_at ? new Date(link.expires_at).toLocaleString() : "無期限";
+      byId("stats").textContent = `已轉址 ${link.clicks} 次 · 上限 ${link.max_clicks ?? "不限"} · 到期時間 ${expiry}`;
+      remove.hidden = link.status === "deleted";
+      byId("details").hidden = false;
     }
 
-    form.addEventListener("submit", async (event) => {
-      event.preventDefault();
+    async function request(path, options) {
       error.hidden = true;
-      submit.disabled = true;
-
-      const body = { url: form.url.value.trim() };
-      const customCode = form.custom_code.value.trim();
-      if (customCode) body.custom_code = customCode;
-
+      byId("details").hidden = true;
+      const controls = document.querySelectorAll("button, input");
+      controls.forEach(control => control.disabled = true);
       try {
-        const response = await fetch("/api/links", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(body),
-        });
+        let response = await fetch(path, options);
+        if (response.status === 204) response = await fetch(path);
         const data = await response.json();
-        if (!response.ok) {
-          showError(MESSAGES[data.error.code] ?? data.error.message);
-          return;
+        if (response.ok) render(data);
+        else {
+          error.textContent = messages[data.error.code] ?? data.error.message;
+          error.hidden = false;
         }
-        shortUrl.textContent = data.short_url;
-        shortUrl.href = data.short_url;
-        copy.textContent = "複製";
-        result.hidden = false;
       } catch {
-        showError("無法連線到伺服器。");
+        error.textContent = "無法取得伺服器回應，請重新查詢。";
+        error.hidden = false;
       } finally {
-        submit.disabled = false;
+        controls.forEach(control => control.disabled = false);
       }
+    }
+
+    byId("form").addEventListener("submit", event => {
+      event.preventDefault();
+      const body = {url: byId("url").value.trim()};
+      const custom = byId("custom_code").value.trim();
+      if (custom) body.custom_code = custom;
+      if (byId("ttl").value) body.ttl_minutes = byId("ttl").valueAsNumber;
+      if (byId("limit").value) body.max_clicks = byId("limit").valueAsNumber;
+      request("/api/links", {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify(body),
+      });
     });
 
+    byId("lookup").addEventListener("submit", event => {
+      event.preventDefault();
+      request("/api/links/" + encodeURIComponent(byId("code").value));
+    });
+    remove.addEventListener("click", () => {
+      if (confirm(`確定刪除「${currentCode}」？短碼將永久保留，無法復原。`)) {
+        request("/api/links/" + encodeURIComponent(currentCode), {method: "DELETE"});
+      }
+    });
     copy.addEventListener("click", async () => {
-      await navigator.clipboard.writeText(shortUrl.textContent);
-      copy.textContent = "已複製";
+      try {
+        await navigator.clipboard.writeText(shortUrl.textContent);
+        copy.textContent = "已複製";
+      } catch {
+        copy.textContent = "請手動複製";
+      }
     });
   </script>
 </body>

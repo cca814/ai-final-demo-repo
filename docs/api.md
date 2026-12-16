@@ -24,7 +24,9 @@
 ```json
 {
   "url": "https://www.nycu.edu.tw/",
-  "custom_code": "nycu"
+  "custom_code": "nycu",
+  "ttl_minutes": 60,
+  "max_clicks": 50
 }
 ```
 
@@ -32,6 +34,10 @@
 |---|---|---|---|
 | `url` | string | 是 | 原網址，只接受 `http://` 或 `https://` 開頭，最長 2048 字元 |
 | `custom_code` | string | 否 | 自訂短碼，3 到 32 個字元，只能包含英文字母、數字、`-`、`_` |
+| `ttl_minutes` | integer | 否 | 自建立起有效 1 至 525600 分鐘 |
+| `max_clicks` | integer | 否 | 允許成功轉址 1 至 1000000 次 |
+
+兩個限制可單獨或同時設定，省略或傳 `null` 表示該項不限制。只接受 JSON 整數，字串、浮點數與布林值都會被拒絕。
 
 沒有給 `custom_code` 時，系統會自動產生 7 碼的短碼，只使用 Base58 字元（不含容易看錯的 `0`、`O`、`I`、`l`）。
 
@@ -46,7 +52,10 @@
   "url": "https://www.nycu.edu.tw/",
   "clicks": 0,
   "created_at": "2026-12-14T08:30:00Z",
-  "deleted_at": null
+  "deleted_at": null,
+  "expires_at": "2026-12-14T09:30:00Z",
+  "max_clicks": 50,
+  "status": "active"
 }
 ```
 
@@ -58,20 +67,24 @@
 | `clicks` | 被轉址的次數 |
 | `created_at` | 建立時間 |
 | `deleted_at` | 刪除時間；尚未刪除時為 `null` |
+| `expires_at` | UTC 到期時間，無期限為 `null` |
+| `max_clicks` | 轉址次數上限，無上限為 `null` |
+| `status` | 依序判定為 `deleted`（已刪除）、`expired`（已到期）、`exhausted`（次數用盡）或 `active`（可轉址） |
 
 ### 錯誤
 
 | 狀態碼 | `error.code` | 情況 |
 |---|---|---|
+| `400` | `invalid_limits` | 有效時間或轉址上限的型別或範圍錯誤 |
 | `400` | `invalid_url` | 網址格式錯誤、不是 http/https、或超過 2048 字元 |
 | `400` | `invalid_code` | 自訂短碼格式不符 |
-| `409` | `code_taken` | 自訂短碼已經被使用，包含已經被刪除的短碼 |
+| `409` | `code_taken` | 自訂短碼已經被使用，包含已到期、次數用盡和已刪除的短碼 |
 
 ---
 
 ## `GET /{code}`
 
-轉址到短碼對應的原網址，並把點擊次數加 1。
+只有 `active` 才會轉址並計數。最後一次額度仍回傳 302，下一次起回傳 410。到期時間一到就停止轉址。失敗的請求不計次。
 
 ### 回應
 
@@ -80,6 +93,7 @@
 ```
 HTTP/1.1 302 Found
 location: https://www.nycu.edu.tw/
+cache-control: no-store
 ```
 
 使用 302 而不是 301，是因為瀏覽器會快取 301，之後的點擊就不會經過伺服器，點擊次數會少算。見 [ADR-0004](adr/0004-redirect-status-code.md)。
@@ -90,12 +104,14 @@ location: https://www.nycu.edu.tw/
 |---|---|---|
 | `404` | `not_found` | 短碼不存在 |
 | `410` | `gone` | 短網址已被刪除 |
+| `410` | `expired` | 目前時間已達或超過到期時間 |
+| `410` | `exhausted` | 已達轉址上限 |
 
 ---
 
 ## `GET /api/links/{code}`
 
-查詢短網址的資訊。查詢本身不會增加點擊次數。
+查詢短網址的資訊。查詢本身不會增加點擊次數。已到期或次數用盡仍回傳 200，包含原網址和統計，也可以繼續執行刪除。
 
 已刪除的短網址仍然可以查詢，回應中的 `deleted_at` 會是刪除時間，`clicks` 保留刪除前的數字。
 
@@ -110,7 +126,10 @@ location: https://www.nycu.edu.tw/
   "url": "https://www.nycu.edu.tw/",
   "clicks": 42,
   "created_at": "2026-12-14T08:30:00Z",
-  "deleted_at": null
+  "deleted_at": null,
+  "expires_at": "2026-12-14T09:30:00Z",
+  "max_clicks": 50,
+  "status": "active"
 }
 ```
 
