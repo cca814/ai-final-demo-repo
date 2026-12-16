@@ -8,16 +8,8 @@ import sys
 from urllib import request
 from urllib.parse import quote
 
-from ai_config import (
-    CLAUDE_EFFORT,
-    DEFAULT_MODELS,
-    MAX_OUTPUT_TOKENS,
-    claude_texts,
-    gemini_texts,
-    resolve_model,
-    resolve_provider,
-    resolve_timeout,
-)
+from ai_config import (DEFAULT_MODELS, GEMINI_MAX_OUTPUT_TOKENS, gemini_texts, resolve_model,
+                       resolve_provider, resolve_timeout)
 
 API_KEYS = {
     "openai": "OPENAI_API_KEY",
@@ -227,7 +219,7 @@ def generate_checklist(provider, model, context, timeout):
         payload = {
             "systemInstruction": {"parts": [{"text": INSTRUCTIONS}]},
             "contents": [{"role": "user", "parts": [{"text": context}]}],
-            "generationConfig": {"maxOutputTokens": MAX_OUTPUT_TOKENS},
+            "generationConfig": {"maxOutputTokens": GEMINI_MAX_OUTPUT_TOKENS},
         }
     elif provider == "anthropic":
         url = "https://api.anthropic.com/v1/messages"
@@ -235,8 +227,7 @@ def generate_checklist(provider, model, context, timeout):
         payload = {
             "model": model,
             "system": INSTRUCTIONS,
-            "max_tokens": MAX_OUTPUT_TOKENS,
-            "output_config": {"effort": CLAUDE_EFFORT},
+            "max_tokens": 16384,
             "messages": [{"role": "user", "content": context}],
         }
     else:
@@ -263,7 +254,13 @@ def generate_checklist(provider, model, context, timeout):
     elif provider == "google":
         texts = gemini_texts(data)
     elif provider == "anthropic":
-        texts = claude_texts(data)
+        if data.get("stop_reason") != "end_turn":
+            raise ValueError("Claude response did not complete.")
+        texts = [
+            block.get("text", "")
+            for block in data.get("content", [])
+            if block.get("type") == "text"
+        ]
     else:
         raise ValueError(f"Unsupported provider: {provider}")
     result = "\n".join(texts).strip()
@@ -306,9 +303,7 @@ def main(argv=None):
     else:
         context = collect_context(args.repo_path, output, revision=revision)
         model = resolve_model(args.provider, args.model, args.repo_path)
-        checklist = generate_checklist(
-            args.provider, model, context, resolve_timeout(args.repo_path)
-        )
+        checklist = generate_checklist(args.provider, model, context, resolve_timeout(args.repo_path))
         checklist += f"\n<!-- main-commit: {revision} -->\n"
         output.parent.mkdir(parents=True, exist_ok=True)
         temporary = output.with_suffix(".tmp")

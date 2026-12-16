@@ -24,16 +24,8 @@ from urllib.parse import quote
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from checklist_generator import API_KEYS, collect_context  # noqa: E402
-from ai_config import (
-    CLAUDE_EFFORT,
-    DEFAULT_MODELS,
-    MAX_OUTPUT_TOKENS,  # noqa: E402
-    claude_texts,
-    gemini_texts,
-    resolve_model,
-    resolve_provider,
-    resolve_timeout,
-)
+from ai_config import (DEFAULT_MODELS, GEMINI_MAX_OUTPUT_TOKENS, gemini_texts,  # noqa: E402
+                       resolve_model, resolve_provider, resolve_timeout)
 
 GENERATOR_NAME = "intent-supervisor"
 GENERATOR_VERSION = "0.1.0"
@@ -102,10 +94,7 @@ def http_json(method, url, body=None, token=None):
     try:
         return status, json.loads(raw) if raw else None
     except json.JSONDecodeError:
-        return status, {
-            "error": "non_json_response",
-            "body": raw[:500].decode("utf-8", "replace"),
-        }
+        return status, {"error": "non_json_response", "body": raw[:500].decode("utf-8", "replace")}
 
 
 def get_current_state(api_url, project_id, http=http_json):
@@ -121,16 +110,7 @@ def get_current_state(api_url, project_id, http=http_json):
 def merged_diff(repo_path, merge_sha):
     """Changes the merge brought into main: first parent -> merge commit."""
     result = subprocess.run(
-        [
-            "git",
-            "-C",
-            str(repo_path),
-            "diff",
-            "--stat",
-            "--patch",
-            f"{merge_sha}^1",
-            merge_sha,
-        ],
+        ["git", "-C", str(repo_path), "diff", "--stat", "--patch", f"{merge_sha}^1", merge_sha],
         capture_output=True,
         text=True,
         errors="replace",
@@ -165,7 +145,7 @@ def call_llm(provider, model, instructions, user_input, timeout):
         payload = {
             "systemInstruction": {"parts": [{"text": instructions}]},
             "contents": [{"role": "user", "parts": [{"text": user_input}]}],
-            "generationConfig": {"maxOutputTokens": MAX_OUTPUT_TOKENS},
+            "generationConfig": {"maxOutputTokens": GEMINI_MAX_OUTPUT_TOKENS},
         }
     elif provider == "anthropic":
         url = "https://api.anthropic.com/v1/messages"
@@ -173,14 +153,12 @@ def call_llm(provider, model, instructions, user_input, timeout):
         payload = {
             "model": model,
             "system": instructions,
-            "max_tokens": MAX_OUTPUT_TOKENS,
-            "output_config": {"effort": CLAUDE_EFFORT},
+            "max_tokens": 16384,
+            "messages": [{"role": "user", "content": user_input}],
         }
     else:
         raise ValueError(f"Unsupported provider: {provider}")
-    req = request.Request(
-        url, data=json.dumps(payload).encode("utf-8"), headers=headers
-    )
+    req = request.Request(url, data=json.dumps(payload).encode("utf-8"), headers=headers)
     with request.urlopen(req, timeout=timeout) as response:
         data = json.load(response)
     if provider == "openai":
@@ -196,7 +174,9 @@ def call_llm(provider, model, instructions, user_input, timeout):
     elif provider == "google":
         texts = gemini_texts(data)
     else:
-        texts = claude_texts(data)
+        if data.get("stop_reason") != "end_turn":
+            raise ValueError("Claude response did not complete.")
+        texts = [b.get("text", "") for b in data.get("content", []) if b.get("type") == "text"]
     return "\n".join(texts)
 
 
@@ -210,9 +190,7 @@ def clean_markdown(text):
     if not text:
         raise ValueError("Provider returned an empty Project State.")
     if len(text) > MAX_CONTENT_CHARS:
-        raise ValueError(
-            f"Project State is longer than {MAX_CONTENT_CHARS} characters."
-        )
+        raise ValueError(f"Project State is longer than {MAX_CONTENT_CHARS} characters.")
     return text + "\n"
 
 
@@ -260,9 +238,7 @@ def generate_content(provider, model, previous_content, repo_path):
         },
         ensure_ascii=False,
     )
-    return clean_markdown(
-        call_llm(provider, model, INSTRUCTIONS, user_input, resolve_timeout(repo_path))
-    )
+    return clean_markdown(call_llm(provider, model, INSTRUCTIONS, user_input, resolve_timeout(repo_path)))
 
 
 def submit(api_url, token, project_id, generate, http=http_json, log=print):
@@ -277,32 +253,21 @@ def submit(api_url, token, project_id, generate, http=http_json, log=print):
         content, model = generate(current["content"] if current else None)
         snapshot = build_snapshot(base_id, content, model)
         status, body = http(
-            "POST",
-            f"{api_url}/api/projects/{quote(project_id)}/states",
-            snapshot,
-            token,
+            "POST", f"{api_url}/api/projects/{quote(project_id)}/states", snapshot, token
         )
         if status in (200, 201):
             log(f"HTTP {status}: {body}")
             return snapshot, body
         if status == 409:
-            log(
-                f"HTTP 409: current state moved to {body.get('current_state_id')}; retrying."
-            )
+            log(f"HTTP 409: current state moved to {body.get('current_state_id')}; retrying.")
             continue
         raise RuntimeError(f"POST snapshot failed: HTTP {status} {body}")
-    raise RuntimeError(
-        f"Gave up after {MAX_ATTEMPTS} attempts: base state kept moving."
-    )
+    raise RuntimeError(f"Gave up after {MAX_ATTEMPTS} attempts: base state kept moving.")
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "--provider",
-        choices=DEFAULT_MODELS,
-        help="Override ai.provider from repository config",
-    )
+    parser.add_argument("--provider", choices=DEFAULT_MODELS, help="Override ai.provider from repository config")
     parser.add_argument("--model", help="Override the provider's default model")
     parser.add_argument("--repo-path", default=".")
     parser.add_argument(
@@ -330,17 +295,12 @@ def main(argv=None):
     model = resolve_model(args.provider, args.model, args.repo_path)
 
     def generate(previous_content):
-        return (
-            generate_content(args.provider, model, previous_content, args.repo_path),
-            model,
-        )
+        return generate_content(args.provider, model, previous_content, args.repo_path), model
 
     if args.dry_run:
         current = get_current_state(api_url, project_id)
         content, _ = generate(current["content"] if current else None)
-        snapshot = build_snapshot(
-            current["event_id"] if current else None, content, model
-        )
+        snapshot = build_snapshot(current["event_id"] if current else None, content, model)
         result = {"dry_run": True}
     else:
         snapshot, result = submit(api_url, token, project_id, generate)
