@@ -9,6 +9,7 @@
 | [0003](0003-short-code-generation.md) | 短碼產生方式 | 已採用 |
 | [0004](0004-redirect-status-code.md) | 轉址使用的 HTTP 狀態碼 | 已採用 |
 | [0005](0005-deletion-strategy.md) | 刪除短網址的方式 | 已採用 |
+| [0006](0006-link-limits.md) | 在轉址時檢查期限與次數 | 已採用 |
 
 ## 格式
 
