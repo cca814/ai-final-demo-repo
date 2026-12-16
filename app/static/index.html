@@ -1,0 +1,151 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>短網址服務</title>
+  <style>
+    :root {
+      --bg: #f6f7f9;
+      --card: #ffffff;
+      --text: #1d2330;
+      --muted: #5f6b7a;
+      --border: #d7dce3;
+      --accent: #2f6fde;
+      --error-bg: #fdecec;
+      --error-text: #a12626;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      display: grid;
+      place-items: center;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans TC", sans-serif;
+    }
+    main {
+      width: min(560px, 92vw);
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 32px;
+    }
+    h1 { margin: 0 0 4px; font-size: 24px; }
+    p.sub { margin: 0 0 24px; color: var(--muted); }
+    label { display: block; font-weight: 600; margin: 16px 0 6px; }
+    label small { font-weight: 400; color: var(--muted); }
+    input {
+      width: 100%;
+      padding: 10px 12px;
+      font-size: 16px;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+    }
+    input:focus { outline: 2px solid var(--accent); outline-offset: 1px; }
+    button {
+      padding: 10px 16px;
+      font-size: 16px;
+      border: none;
+      border-radius: 8px;
+      background: var(--accent);
+      color: #fff;
+      cursor: pointer;
+    }
+    button:disabled { opacity: 0.6; cursor: default; }
+    form button { margin-top: 20px; width: 100%; }
+    .result, .error {
+      margin-top: 20px;
+      padding: 14px 16px;
+      border-radius: 8px;
+    }
+    .result { border: 1px solid var(--border); display: flex; gap: 12px; align-items: center; }
+    .result a { flex: 1; color: var(--accent); font-weight: 600; word-break: break-all; }
+    .result button { padding: 6px 12px; font-size: 14px; }
+    .error { background: var(--error-bg); color: var(--error-text); }
+    [hidden] { display: none; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>短網址服務</h1>
+    <p class="sub">貼上長網址，取得一個短網址。</p>
+
+    <form id="form">
+      <label for="url">原網址</label>
+      <input id="url" name="url" type="text" placeholder="https://example.com/a/very/long/path" required>
+
+      <label for="custom_code">自訂短碼 <small>（選填，3–32 個英數字、- 或 _）</small></label>
+      <input id="custom_code" name="custom_code" type="text" placeholder="my-link">
+
+      <button id="submit" type="submit">產生短網址</button>
+    </form>
+
+    <div id="result" class="result" hidden>
+      <a id="short-url" href="#" target="_blank" rel="noopener"></a>
+      <button id="copy" type="button">複製</button>
+    </div>
+
+    <div id="error" class="error" role="alert" hidden></div>
+  </main>
+
+  <script>
+    const form = document.getElementById("form");
+    const submit = document.getElementById("submit");
+    const result = document.getElementById("result");
+    const shortUrl = document.getElementById("short-url");
+    const copy = document.getElementById("copy");
+    const error = document.getElementById("error");
+
+    const MESSAGES = {
+      invalid_url: "網址格式不正確，請輸入 http:// 或 https:// 開頭的網址。",
+      invalid_code: "自訂短碼格式不正確，或使用了保留字。",
+      code_taken: "這個自訂短碼已經被使用了，請換一個。",
+      invalid_request: "請求格式錯誤。",
+    };
+
+    function showError(message) {
+      result.hidden = true;
+      error.textContent = message;
+      error.hidden = false;
+    }
+
+    form.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      error.hidden = true;
+      submit.disabled = true;
+
+      const body = { url: form.url.value.trim() };
+      const customCode = form.custom_code.value.trim();
+      if (customCode) body.custom_code = customCode;
+
+      try {
+        const response = await fetch("/api/links", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        });
+        const data = await response.json();
+        if (!response.ok) {
+          showError(MESSAGES[data.error.code] ?? data.error.message);
+          return;
+        }
+        shortUrl.textContent = data.short_url;
+        shortUrl.href = data.short_url;
+        copy.textContent = "複製";
+        result.hidden = false;
+      } catch {
+        showError("無法連線到伺服器。");
+      } finally {
+        submit.disabled = false;
+      }
+    });
+
+    copy.addEventListener("click", async () => {
+      await navigator.clipboard.writeText(shortUrl.textContent);
+      copy.textContent = "已複製";
+    });
+  </script>
+</body>
+</html>

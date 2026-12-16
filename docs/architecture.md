@@ -1,0 +1,109 @@
+# 系統架構
+
+## 概觀
+
+```
+┌──────────────┐   HTTP    ┌──────────────────────────────┐        ┌─────────────┐
+│  瀏覽器       │ ────────▶ │  FastAPI 應用程式              │ ─────▶ │  SQLite     │
+│  index.html  │ ◀──────── │  main.py (路由)               │ ◀───── │ shortener.db│
+└──────────────┘           │   ├─ codes.py (短碼)           │        └─────────────┘
+                           │   ├─ db.py    (資料存取)        │
+┌──────────────┐   HTTP    │   ├─ models.py(資料模型)        │
+│  curl / 程式  │ ────────▶ │   └─ config.py(設定)           │
+└──────────────┘           └──────────────────────────────┘
+```
+
+整個服務是一個 FastAPI 程序，前端頁面也由同一個程序以靜態檔案提供，所以只要啟動一個指令就能使用。
+
+## 模組職責
+
+| 模組 | 職責 | 依賴 |
+|---|---|---|
+| `config.py` | 從環境變數讀取設定，提供預設值 | 無 |
+| `codes.py` | 產生隨機短碼、驗證自訂短碼格式 | 無 |
+| `db.py` | 建立資料表、新增、查詢、標記刪除、累計點擊 | `config` |
+| `models.py` | 定義請求與回應的 Pydantic 模型 | 無 |
+| `main.py` | 定義路由、驗證輸入、組合回應、處理錯誤 | 以上全部 |
+
+`codes.py` 和 `db.py` 彼此不依賴，路由層負責把兩者組合起來，這樣兩者都可以單獨測試。
+
+## 資料模型
+
+只有一張資料表 `links`：
+
+```sql
+CREATE TABLE IF NOT EXISTS links (
+    code        TEXT PRIMARY KEY,
+    url         TEXT NOT NULL,
+    clicks      INTEGER NOT NULL DEFAULT 0,
+    created_at  TEXT NOT NULL,
+    deleted_at  TEXT
+);
+```
+
+| 欄位 | 說明 |
+|---|---|
+| `code` | 短碼，主鍵，因此天然唯一 |
+| `url` | 原網址 |
+| `clicks` | 被轉址的次數 |
+| `created_at` | 建立時間，ISO 8601 UTC 字串 |
+| `deleted_at` | 刪除時間，ISO 8601 UTC 字串；尚未刪除為 `NULL` |
+
+刪除採用 soft delete：只把 `deleted_at` 設為刪除時間，資料列本身保留，所以點擊統計在刪除後仍然查得到。因為短碼是主鍵，已刪除的短碼不會再被自動產生或自訂使用，舊的短網址不會意外指向別的網站。見 [ADR-0005](adr/0005-deletion-strategy.md)。
+
+## 短碼產生
+
+- 字元集：Base58，也就是從 `0-9`、`a-z`、`A-Z` 去掉容易看錯的 `0`、`O`、`I`、`l`，共 58 個字元
+- 長度：7 碼（可用 `CODE_LENGTH` 修改）
+- 使用 Python 的 `secrets` 模組產生，避免短碼可以被預測
+- 組合數：58⁷ ≈ 2.2 兆
+
+產生後如果和現有短碼重複，就重新產生，最多重試 5 次。以本專案的規模，撞號機率極低，重試 5 次仍失敗代表系統有問題，會回傳 `500`。產生的短碼如果剛好是保留字（只有 `CODE_LENGTH` 設得很小時才可能發生），也會重新產生。
+
+細節見 [ADR-0003](adr/0003-short-code-generation.md)。
+
+### 自訂短碼規則
+
+- 長度 3 到 32 個字元
+- 只能包含 `A-Z`、`a-z`、`0-9`、`-`、`_`
+- 不能是保留字：`api`、`docs`、`redoc`、`openapi.json`、`static`（避免和系統路由衝突）
+
+## 主要流程
+
+### 建立短網址
+
+```
+POST /api/links
+  │
+  ├─ 驗證 url（http/https、長度 ≤ 2048）── 失敗 → 400 invalid_url
+  │
+  ├─ 有 custom_code？
+  │    ├─ 是 → 驗證格式 ── 失敗 → 400 invalid_code
+  │    │        └─ 寫入資料庫 ── 主鍵衝突（含已刪除的短碼）→ 409 code_taken
+  │    └─ 否 → 產生隨機短碼 → 寫入資料庫（撞號則重試）
+  │
+  └─ 回傳 201
+```
+
+### 轉址
+
+```
+GET /{code}
+  │
+  ├─ 查資料庫 ── 找不到 → 404 not_found
+  ├─ deleted_at 有值？── 是 → 410 gone
+  ├─ clicks + 1
+  └─ 回傳 302，Location = 原網址
+```
+
+點擊次數用一條 `UPDATE links SET clicks = clicks + 1 WHERE code = ?` 完成，避免同時多個請求時「讀取後再寫回」造成計數遺失。
+
+轉址狀態碼的選擇見 [ADR-0004](adr/0004-redirect-status-code.md)。
+
+## 錯誤處理
+
+路由層遇到錯誤時丟出自訂的 `APIError(status, code, message)`，由一個全域的 exception handler 轉成統一的 JSON 格式（見 [API 規格](api.md#錯誤回應格式)）。FastAPI 內建的請求驗證錯誤也會被轉成同樣的格式。
+
+## 資料庫連線
+
+每個請求開一個新的 SQLite 連線，請求結束就關閉。SQLite 開連線的成本很低，這樣做可以避免多執行緒共用連線的問題。應用程式啟動時會執行 `CREATE TABLE IF NOT EXISTS`，所以不需要另外的初始化指令。

@@ -1,0 +1,23 @@
+{
+  "project": {
+    "id": "ai-final-demo-project",
+    "name": "URL Shortener"
+  },
+  "reviewer_min_level": 4,
+  "block_min_level": 5,
+  "review_inconclusive": true,
+  "block_inconclusive": false,
+  "default_owners": ["cca814"],
+  "dimension_owners": {},
+  "max_files_per_key": 10,
+  "ignore_keys": [],
+  "ai": {
+    "provider": "anthropic",
+    "models": {
+      "google": "gemini-4-hydrogen",
+      "openai": "gpt-4.1-mini",
+      "anthropic": "claude-haiku-5-5"
+    },
+    "timeout_seconds": 300
+  }
+}
