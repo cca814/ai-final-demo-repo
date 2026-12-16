@@ -3,7 +3,9 @@
 import sqlite3
 from collections.abc import Iterator
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+
+from .models import LinkStatus
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS links (
@@ -11,7 +13,9 @@ CREATE TABLE IF NOT EXISTS links (
     url         TEXT NOT NULL,
     clicks      INTEGER NOT NULL DEFAULT 0,
     created_at  TEXT NOT NULL,
-    deleted_at  TEXT
+    deleted_at  TEXT,
+    expires_at  TEXT,
+    max_clicks  INTEGER
 );
 """
 
@@ -20,16 +24,35 @@ class CodeTakenError(Exception):
     """The short code already exists, including deleted links."""
 
 
-def now_iso() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+def utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def iso(value: datetime) -> str:
+    return value.isoformat().replace("+00:00", "Z")
+
+
+def link_status(row: sqlite3.Row) -> LinkStatus:
+    if row["deleted_at"] is not None:
+        return "deleted"
+    if row["expires_at"] is not None:
+        deadline = datetime.fromisoformat(row["expires_at"].replace("Z", "+00:00"))
+        if utc_now() >= deadline:
+            return "expired"
+    if row["max_clicks"] is not None and row["clicks"] >= row["max_clicks"]:
+        return "exhausted"
+    return "active"
 
 
 @contextmanager
-def connect(path: str) -> Iterator[sqlite3.Connection]:
+def connect(path: str, *, immediate: bool = False) -> Iterator[sqlite3.Connection]:
     """Open a connection for one request; commit only if no error was raised."""
     conn = sqlite3.connect(path)
     conn.row_factory = sqlite3.Row
     try:
+        if immediate:
+            # Serialize read/check/write with other redirects and deletions.
+            conn.execute("BEGIN IMMEDIATE")
         yield conn
         conn.commit()
     finally:
@@ -37,22 +60,33 @@ def connect(path: str) -> Iterator[sqlite3.Connection]:
 
 
 def init_db(path: str) -> None:
-    with connect(path) as conn:
-        conn.executescript(SCHEMA)
+    with connect(path, immediate=True) as conn:
+        conn.execute(SCHEMA)
+        columns = {row["name"] for row in conn.execute("PRAGMA table_info(links)")}
+        if "expires_at" not in columns:
+            conn.execute("ALTER TABLE links ADD COLUMN expires_at TEXT")
+        if "max_clicks" not in columns:
+            conn.execute("ALTER TABLE links ADD COLUMN max_clicks INTEGER")
 
 
 def get_link(conn: sqlite3.Connection, code: str) -> sqlite3.Row | None:
     return conn.execute(
-        "SELECT code, url, clicks, created_at, deleted_at FROM links WHERE code = ?",
+        "SELECT * FROM links WHERE code = ?",
         (code,),
     ).fetchone()
 
 
-def insert_link(conn: sqlite3.Connection, code: str, url: str) -> sqlite3.Row:
+def insert_link(
+    conn: sqlite3.Connection, code: str, url: str,
+    ttl_minutes: int | None, max_clicks: int | None,
+) -> sqlite3.Row:
+    created = utc_now()
+    expires = iso(created + timedelta(minutes=ttl_minutes)) if ttl_minutes else None
     try:
         conn.execute(
-            "INSERT INTO links (code, url, created_at) VALUES (?, ?, ?)",
-            (code, url, now_iso()),
+            "INSERT INTO links (code, url, created_at, expires_at, max_clicks) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (code, url, iso(created), expires, max_clicks),
         )
     except sqlite3.IntegrityError as exc:
         raise CodeTakenError(code) from exc
@@ -68,5 +102,5 @@ def soft_delete(conn: sqlite3.Connection, code: str) -> None:
     # The row stays, so its statistics remain and its code is never reused.
     conn.execute(
         "UPDATE links SET deleted_at = ? WHERE code = ? AND deleted_at IS NULL",
-        (now_iso(), code),
+        (iso(utc_now()), code),
     )

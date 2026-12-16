@@ -1,11 +1,17 @@
 """Request and response models."""
 
-from pydantic import BaseModel
+from typing import Literal
+
+from pydantic import BaseModel, Field
+
+LinkStatus = Literal["active", "expired", "exhausted", "deleted"]
 
 
 class CreateLinkRequest(BaseModel):
     url: str
     custom_code: str | None = None
+    ttl_minutes: int | None = Field(default=None, strict=True, ge=1, le=525600)
+    max_clicks: int | None = Field(default=None, strict=True, ge=1, le=1000000)
 
 
 class LinkResponse(BaseModel):
@@ -15,3 +21,6 @@ class LinkResponse(BaseModel):
     clicks: int
     created_at: str
     deleted_at: str | None
+    expires_at: str | None
+    max_clicks: int | None
+    status: LinkStatus

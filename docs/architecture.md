@@ -21,7 +21,7 @@
 |---|---|---|
 | `config.py` | 從環境變數讀取設定，提供預設值 | 無 |
 | `codes.py` | 產生隨機短碼、驗證自訂短碼格式 | 無 |
-| `db.py` | 建立資料表、新增、查詢、標記刪除、累計點擊 | `config` |
+| `db.py` | 升級資料表、新增、判定狀態、查詢、標記刪除、累計點擊 | `models` |
 | `models.py` | 定義請求與回應的 Pydantic 模型 | 無 |
 | `main.py` | 定義路由、驗證輸入、組合回應、處理錯誤 | 以上全部 |
 
@@ -37,7 +37,9 @@ CREATE TABLE IF NOT EXISTS links (
     url         TEXT NOT NULL,
     clicks      INTEGER NOT NULL DEFAULT 0,
     created_at  TEXT NOT NULL,
-    deleted_at  TEXT
+    deleted_at  TEXT,
+    expires_at  TEXT,
+    max_clicks  INTEGER
 );
 ```
 
@@ -48,6 +50,10 @@ CREATE TABLE IF NOT EXISTS links (
 | `clicks` | 被轉址的次數 |
 | `created_at` | 建立時間，ISO 8601 UTC 字串 |
 | `deleted_at` | 刪除時間，ISO 8601 UTC 字串；尚未刪除為 `NULL` |
+| `expires_at` | 建立時間加上 `ttl_minutes`，UTC 字串，無期限為 `NULL` |
+| `max_clicks` | 轉址次數上限，無上限為 `NULL` |
+
+`status` 由 `db.link_status` 依查詢當下的時間與資料計算，無須背景工作或額外欄位。若次數先用盡，之後到期，狀態會從 `exhausted` 變成 `expired`。詳見 [ADR-0006](adr/0006-link-limits.md)。
 
 刪除採用 soft delete：只把 `deleted_at` 設為刪除時間，資料列本身保留，所以點擊統計在刪除後仍然查得到。因為短碼是主鍵，已刪除的短碼不會再被自動產生或自訂使用，舊的短網址不會意外指向別的網站。見 [ADR-0005](adr/0005-deletion-strategy.md)。
 
@@ -75,6 +81,7 @@ CREATE TABLE IF NOT EXISTS links (
 ```
 POST /api/links
   │
+  ├─ 驗證 ttl_minutes、max_clicks ── 失敗 → 400 invalid_limits
   ├─ 驗證 url（http/https、長度 ≤ 2048）── 失敗 → 400 invalid_url
   │
   ├─ 有 custom_code？
@@ -90,13 +97,16 @@ POST /api/links
 ```
 GET /{code}
   │
+  ├─ BEGIN IMMEDIATE
   ├─ 查資料庫 ── 找不到 → 404 not_found
   ├─ deleted_at 有值？── 是 → 410 gone
-  ├─ clicks + 1
+  ├─ 現在 ≥ expires_at？── 是 → 410 expired
+  ├─ clicks ≥ max_clicks？── 是 → 410 exhausted
+  ├─ clicks + 1 並提交交易
   └─ 回傳 302，Location = 原網址
 ```
 
-點擊次數用一條 `UPDATE links SET clicks = clicks + 1 WHERE code = ?` 完成，避免同時多個請求時「讀取後再寫回」造成計數遺失。
+未設定的限制略過。轉址和刪除在讀取前就取得寫入交易，確保下一個寫入者看到更新後的狀態。點擊次數用一條 `UPDATE links SET clicks = clicks + 1 WHERE code = ?` 完成，避免同時多個請求時「讀取後再寫回」造成計數遺失。
 
 轉址狀態碼的選擇見 [ADR-0004](adr/0004-redirect-status-code.md)。
 
@@ -106,4 +116,4 @@ GET /{code}
 
 ## 資料庫連線
 
-每個請求開一個新的 SQLite 連線，請求結束就關閉。SQLite 開連線的成本很低，這樣做可以避免多執行緒共用連線的問題。應用程式啟動時會執行 `CREATE TABLE IF NOT EXISTS`，所以不需要另外的初始化指令。
+每個請求開一個新的 SQLite 連線，請求結束就關閉。SQLite 開連線的成本很低，這樣做可以避免多執行緒共用連線的問題。啟動時在同一個寫入交易中建立資料表、用 `PRAGMA table_info(links)` 檢查欄位，再用 `ALTER TABLE` 補上缺少的欄位。舊資料的兩項限制預設為 `NULL`，重複啟動不會重設資料。

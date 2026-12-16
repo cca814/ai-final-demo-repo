@@ -2,6 +2,18 @@
 
 格式參考 [Keep a Changelog](https://keepachangelog.com/zh-TW/1.1.0/)，版本號遵循 [Semantic Versioning](https://semver.org/lang/zh-TW/)。
 
+## [未發布]
+
+### 新增
+
+- 建立時可指定 `ttl_minutes` 和 `max_clicks`，建立與查詢回應新增 `expires_at`、`max_clicks`、`status`。
+- 已到期與次數用盡分別回傳 `410 expired` 和 `410 exhausted`，保留統計與短碼。
+- 首頁新增限制設定、短碼查詢與確認刪除。
+
+### 變更
+
+- 啟動時自動補齊舊資料表欄位。轉址與刪除使用 SQLite 寫入交易，302 回應加入 `Cache-Control: no-store`。
+
 ## [1.0.0] - 2026-12-14
 
 ### 新增
