@@ -1,7 +1,7 @@
 {
   "project": {
-    "id": "URL Shortener",
-    "name": "url-shortener"
+    "id": "url-shortener",
+    "name": "URL Shortener"
   },
   "reviewer_min_level": 4,
   "block_min_level": 5,
