@@ -6,6 +6,10 @@
 
 ### 新增
 
+- 支援每個短碼的 `max_clicks_per_minute`。超額時回傳 `429 rate_limited` 和 `Retry-After`，首頁顯示重試時間。舊短碼預設不限流。
+- 新增 `GET /api/links/{code}/analytics` 和首頁轉址分析面板，可比較每日流量、來源及裝置。
+- SQLite 自動建立 `daily_clicks`，與累計點擊一起寫入。分析資料從升級後開始累計。
+
 - 建立時可指定 `ttl_minutes` 和 `max_clicks`，建立與查詢回應新增 `expires_at`、`max_clicks`、`status`。
 - 已到期與次數用盡分別回傳 `410 expired` 和 `410 exhausted`，保留統計與短碼。
 - 首頁新增限制設定、短碼查詢與確認刪除。
