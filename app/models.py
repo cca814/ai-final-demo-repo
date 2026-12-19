@@ -24,3 +24,11 @@ class LinkResponse(BaseModel):
     expires_at: str | None
     max_clicks: int | None
     status: LinkStatus
+
+
+class LinkAnalytics(BaseModel):
+    code: str
+    total: int
+    daily: dict[str, int]
+    sources: dict[str, int]
+    devices: dict[str, int]

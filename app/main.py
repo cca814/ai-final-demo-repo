@@ -5,14 +5,14 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from urllib.parse import urlparse
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from . import codes, db
 from .config import get_settings
-from .models import CreateLinkRequest, LinkResponse
+from .models import CreateLinkRequest, LinkAnalytics, LinkResponse
 
 STATIC_DIR = Path(__file__).parent / "static"
 MAX_URL_LENGTH = 2048
@@ -33,7 +33,7 @@ async def lifespan(app: FastAPI):
     yield
 
 
-app = FastAPI(title="URL Shortener", version="1.1.0", lifespan=lifespan)
+app = FastAPI(title="URL Shortener", version="1.2.0", lifespan=lifespan)
 
 
 # ---------- Errors ----------
@@ -54,6 +54,8 @@ async def handle_api_error(request: Request, exc: APIError) -> JSONResponse:
 async def handle_validation_error(request: Request, exc: RequestValidationError) -> JSONResponse:
     for error in exc.errors():
         field = error["loc"][-1] if error["loc"] else None
+        if field == "days":
+            return error_response(400, "invalid_days", "Days must be an integer from 1 to 30.")
         if field in ("ttl_minutes", "max_clicks"):
             return error_response(400, "invalid_limits", f"Invalid {field}: {error['msg']}")
     return error_response(
@@ -109,6 +111,33 @@ def to_response(row: sqlite3.Row) -> LinkResponse:
     )
 
 
+def traffic_source(referrer: str) -> str:
+    try:
+        parsed = urlparse(referrer)
+        host = parsed.hostname
+    except ValueError:
+        return "unknown"
+    if parsed.scheme not in ("http", "https") or not host:
+        return "unknown"
+    host = "." + host.rstrip(".")
+    if host.endswith((".google.com", ".google.com.tw", ".bing.com", ".duckduckgo.com")):
+        return "search"
+    if host.endswith((".facebook.com", ".instagram.com", ".x.com", ".t.co", ".linkedin.com")):
+        return "social"
+    return "other"
+
+
+def device_type(user_agent: str) -> str:
+    agent = user_agent.lower()
+    if any(token in agent for token in ("bot", "crawler", "spider", "preview")):
+        return "bot"
+    if any(token in agent for token in ("mobile", "android", "iphone", "ipad")):
+        return "mobile"
+    if any(token in agent for token in ("windows", "macintosh", "x11", "linux")):
+        return "desktop"
+    return "unknown"
+
+
 # ---------- Routes ----------
 
 @app.get("/", include_in_schema=False)
@@ -153,6 +182,14 @@ def get_link(code: str) -> LinkResponse:
     return to_response(row)
 
 
+@app.get("/api/links/{code}/analytics")
+def analytics(code: str, days: int = Query(7, ge=1, le=30)) -> LinkAnalytics:
+    with db.connect(get_settings().database_path) as conn:
+        if db.get_link(conn, code) is None:
+            raise not_found(code)
+        return db.get_analytics(conn, code, days)
+
+
 @app.delete("/api/links/{code}", status_code=204)
 def delete_link(code: str) -> Response:
     with db.connect(get_settings().database_path, immediate=True) as conn:
@@ -167,7 +204,7 @@ def delete_link(code: str) -> Response:
 
 # Declared last so it never shadows the routes above.
 @app.get("/{code}")
-def redirect(code: str) -> RedirectResponse:
+def redirect(code: str, request: Request) -> RedirectResponse:
     with db.connect(get_settings().database_path, immediate=True) as conn:
         row = db.get_link(conn, code)
         if row is None:
@@ -179,5 +216,7 @@ def redirect(code: str) -> RedirectResponse:
             raise APIError(410, "expired", "This link has expired.")
         if status == "exhausted":
             raise APIError(410, "exhausted", "This link has reached its click limit.")
-        db.increment_clicks(conn, code)
+        source = traffic_source(request.headers.get("referer", ""))
+        device = device_type(request.headers.get("user-agent", ""))
+        db.record_click(conn, code, source, device)
     return RedirectResponse(row["url"], status_code=302, headers={"Cache-Control": "no-store"})

@@ -5,7 +5,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 
-from .models import LinkStatus
+from .models import LinkAnalytics, LinkStatus
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS links (
@@ -62,6 +62,16 @@ def connect(path: str, *, immediate: bool = False) -> Iterator[sqlite3.Connectio
 def init_db(path: str) -> None:
     with connect(path, immediate=True) as conn:
         conn.execute(SCHEMA)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS daily_clicks (
+                code TEXT NOT NULL REFERENCES links(code),
+                day TEXT NOT NULL,
+                source TEXT NOT NULL,
+                device TEXT NOT NULL,
+                clicks INTEGER NOT NULL,
+                PRIMARY KEY (code, day, source, device)
+            )
+        """)
         columns = {row["name"] for row in conn.execute("PRAGMA table_info(links)")}
         if "expires_at" not in columns:
             conn.execute("ALTER TABLE links ADD COLUMN expires_at TEXT")
@@ -93,9 +103,36 @@ def insert_link(
     return get_link(conn, code)
 
 
-def increment_clicks(conn: sqlite3.Connection, code: str) -> None:
-    # A single UPDATE, so concurrent clicks cannot overwrite each other.
+def record_click(conn: sqlite3.Connection, code: str, source: str, device: str) -> None:
     conn.execute("UPDATE links SET clicks = clicks + 1 WHERE code = ?", (code,))
+    conn.execute(
+        """
+        INSERT INTO daily_clicks (code, day, source, device, clicks)
+        VALUES (?, ?, ?, ?, 1)
+        ON CONFLICT (code, day, source, device) DO UPDATE SET clicks = clicks + 1
+        """,
+        (code, utc_now().date().isoformat(), source, device),
+    )
+
+
+def get_analytics(conn: sqlite3.Connection, code: str, days: int) -> LinkAnalytics:
+    today = utc_now().date()
+    start = today - timedelta(days=days - 1)
+    daily = {(start + timedelta(days=i)).isoformat(): 0 for i in range(days)}
+    sources = dict.fromkeys(("search", "social", "other", "unknown"), 0)
+    devices = dict.fromkeys(("mobile", "desktop", "bot", "unknown"), 0)
+    rows = conn.execute(
+        "SELECT day, source, device, clicks FROM daily_clicks "
+        "WHERE code = ? AND day BETWEEN ? AND ?",
+        (code, start.isoformat(), today.isoformat()),
+    )
+    for row in rows:
+        daily[row["day"]] += row["clicks"]
+        sources[row["source"]] += row["clicks"]
+        devices[row["device"]] += row["clicks"]
+    return LinkAnalytics(
+        code=code, total=sum(daily.values()), daily=daily, sources=sources, devices=devices,
+    )
 
 
 def soft_delete(conn: sqlite3.Connection, code: str) -> None:

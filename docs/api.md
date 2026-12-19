@@ -11,6 +11,7 @@
 | `POST` | `/api/links` | 建立短網址 |
 | `GET` | `/{code}` | 轉址到原網址 |
 | `GET` | `/api/links/{code}` | 查詢短網址資訊與點擊次數 |
+| `GET` | `/api/links/{code}/analytics` | 查詢轉址分析 |
 | `DELETE` | `/api/links/{code}` | 刪除短網址 |
 
 ---
@@ -138,6 +139,29 @@ cache-control: no-store
 | 狀態碼 | `error.code` | 情況 |
 |---|---|---|
 | `404` | `not_found` | 短碼不存在 |
+
+---
+
+## `GET /api/links/{code}/analytics`
+
+`days` 預設為 7，接受 1 到 30 的整數，包含 UTC 今天。查詢不消耗額度，已到期、用盡或刪除的連結仍可查詢。未知短碼回傳 `404 not_found`，天數無效回傳 `400 invalid_days`。
+
+假設今天是 2026-12-19，呼叫 `GET /api/links/event/analytics?days=2` 可得到以下 `200 OK` 回應。
+
+```json
+{
+  "code": "event",
+  "total": 3,
+  "daily": {"2026-12-18": 0, "2026-12-19": 3},
+  "sources": {"search": 2, "social": 0, "other": 0, "unknown": 1},
+  "devices": {"mobile": 2, "desktop": 0, "bot": 1, "unknown": 0}
+}
+```
+
+`total` 是期間內記錄到的成功轉址次數。`daily`、`sources`、`devices` 各自加總都等於 `total`。沒有紀錄的日期和類別為 0。升級前的點擊只計入短網址的累計 `clicks`。
+
+- `sources` 依 HTTP(S) `Referer` 主機名及其子網域分類。Google（google.com、google.com.tw）、Bing、DuckDuckGo 歸入 `search`，Facebook、Instagram、X、t.co、LinkedIn 歸入 `social`。其餘可辨識的主機歸入 `other`，缺少或無法解析時歸入 `unknown`。
+- `devices` 依 `User-Agent` 依序判斷爬蟲與預覽、行動裝置、電腦，無法判斷時歸入 `unknown`。標頭可能被省略或偽造，分類僅供估算。
 
 ---
 

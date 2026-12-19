@@ -73,6 +73,13 @@
     #details { margin-top: 18px; overflow-wrap: anywhere; }
     #status { background: #e9f1ff; color: #234982; padding: 4px 10px; border-radius: 12px; }
     #destination, #stats { color: var(--muted); line-height: 1.6; }
+    #analytics { margin: 18px 0; padding: 16px 0; border-block: 1px solid var(--border); }
+    summary { cursor: pointer; color: #234982; font-weight: 600; }
+    select { font: inherit; padding: 4px; }
+    .metric { display: grid; grid-template-columns: 5em 1fr auto; gap: 10px; align-items: center; margin: 6px 0; font-size: 14px; }
+    meter { width: 100%; height: 18px; }
+    #daily { max-height: 220px; overflow: auto; }
+    #analytics small { display: block; color: var(--muted); margin-top: 12px; }
     #delete { background: transparent; color: var(--error-text); padding: 4px 0; }
     @media (max-width: 480px) {
       main { padding: 20px; }
@@ -122,6 +129,25 @@
       </div>
       <p id="destination"></p>
       <p id="stats"></p>
+      <details id="analytics">
+        <summary>轉址分析</summary>
+        <label for="days">統計期間
+          <select id="days">
+            <option value="7">近 7 天</option>
+            <option value="30">近 30 天</option>
+          </select>
+        </label>
+        <p id="summary" role="status"></p>
+        <div id="breakdown" hidden>
+          <strong>每日轉址（UTC）</strong>
+          <div id="daily"></div>
+          <div class="pair">
+            <div><h4>流量來源</h4><div id="sources"></div></div>
+            <div><h4>裝置類型</h4><div id="devices"></div></div>
+          </div>
+        </div>
+        <small>從啟用分析後開始記錄。來源與裝置依請求標頭推估，轉址次數包含預覽和爬蟲。</small>
+      </details>
       <button id="delete" type="button">刪除短網址</button>
     </section>
   </main>
@@ -142,8 +168,63 @@
       gone: "這個短網址已經刪除。",
     };
     let currentCode;
+    const analytics = byId("analytics");
+    const categories = {
+      search: "搜尋", social: "社群", other: "其他", unknown: "未知",
+      mobile: "行動裝置", desktop: "電腦", bot: "爬蟲／預覽",
+    };
+    let pending;
+
+    function showMetrics(id, counts) {
+      const container = byId(id);
+      container.replaceChildren();
+      const max = Math.max(1, ...Object.values(counts));
+      const entries = Object.entries(counts);
+      if (id === "daily") entries.reverse();
+      for (const [key, count] of entries) {
+        const row = document.createElement("div");
+        row.className = "metric";
+        const bar = document.createElement("meter");
+        bar.max = max;
+        bar.value = count;
+        bar.setAttribute("aria-hidden", "true");
+        row.append(categories[key] ?? key.slice(5), bar, String(count));
+        container.append(row);
+      }
+      container.scrollTop = 0;
+    }
+
+    async function loadAnalytics() {
+      pending?.abort();
+      if (!analytics.open) return;
+      pending = new AbortController();
+      const {signal} = pending;
+      const summary = byId("summary");
+      byId("breakdown").hidden = true;
+      summary.textContent = "載入中…";
+      try {
+        const path = "/api/links/" + encodeURIComponent(currentCode) + "/analytics?days=" + byId("days").value;
+        const response = await fetch(path, {signal});
+        const data = await response.json();
+        if (signal.aborted) return;
+        if (!response.ok) {
+          summary.textContent = messages[data.error.code] ?? data.error.message;
+          return;
+        }
+        const dates = Object.keys(data.daily);
+        summary.textContent = dates[0] + " 至 " + dates[dates.length - 1] + "，共轉址 " + data.total + " 次";
+        for (const id of ["daily", "sources", "devices"]) showMetrics(id, data[id]);
+        byId("breakdown").hidden = false;
+      } catch {
+        if (!signal.aborted) summary.textContent = "載入失敗，請收合後重新展開。";
+      }
+    }
+    analytics.addEventListener("toggle", loadAnalytics);
+    byId("days").addEventListener("change", loadAnalytics);
 
     function render(link) {
+      pending?.abort();
+      analytics.open = false;
       currentCode = link.code;
       byId("code").value = link.code;
       byId("status").textContent = labels[link.status];
